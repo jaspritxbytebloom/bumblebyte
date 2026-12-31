@@ -225,7 +225,131 @@ describe('migration runner', () => {
       db.close();
     }
   });
+
+  it('reclaims a stale lock from a dead PID and completes migration without leftover lockfile', async () => {
+    const migrationsDir = createMigrationsDir();
+    writeMigration(migrationsDir, '20260608_000001_locked_ok.ts', `
+      import type Database from 'better-sqlite3';
+
+      export function up(db: Database.Database): void {
+        db.exec('CREATE TABLE IF NOT EXISTS locked_ok (id INTEGER PRIMARY KEY)');
+      }
+
+      export function down(db: Database.Database): void {
+        db.exec('DROP TABLE IF EXISTS locked_ok');
+      }
+    `);
+
+    const dbDir = createMigrationsDir();
+    const dbPath = path.join(dbDir, 'stale-pid.db');
+    const lockPath = `${dbPath}.migrate.lock`;
+    const deadPid = findUnusedPid();
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: deadPid, token: 'dead-owner', createdAt: Date.now() }));
+
+    const db = new Database(dbPath);
+    try {
+      await runMigrations(db, 'up', { migrationsDir, lockTimeoutMs: 2_000 });
+      expect(hasTable(db, 'locked_ok')).toBe(true);
+      expect(fs.existsSync(lockPath)).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('reclaims an aged corrupt lockfile past the grace window', async () => {
+    const migrationsDir = createMigrationsDir();
+    writeMigration(migrationsDir, '20260608_000001_corrupt_ok.ts', `
+      import type Database from 'better-sqlite3';
+
+      export function up(db: Database.Database): void {
+        db.exec('CREATE TABLE IF NOT EXISTS corrupt_ok (id INTEGER PRIMARY KEY)');
+      }
+
+      export function down(db: Database.Database): void {
+        db.exec('DROP TABLE IF EXISTS corrupt_ok');
+      }
+    `);
+
+    const dbDir = createMigrationsDir();
+    const dbPath = path.join(dbDir, 'stale-corrupt.db');
+    const lockPath = `${dbPath}.migrate.lock`;
+    fs.writeFileSync(lockPath, '{not-json');
+    const oldTime = new Date(Date.now() - 10_000);
+    fs.utimesSync(lockPath, oldTime, oldTime);
+
+    const db = new Database(dbPath);
+    try {
+      await runMigrations(db, 'up', { migrationsDir, lockTimeoutMs: 2_000 });
+      expect(hasTable(db, 'corrupt_ok')).toBe(true);
+      expect(fs.existsSync(lockPath)).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('never removes a live PID lock and times out loudly', async () => {
+    const migrationsDir = createMigrationsDir();
+    const dbDir = createMigrationsDir();
+    const dbPath = path.join(dbDir, 'live-lock.db');
+    const lockPath = `${dbPath}.migrate.lock`;
+    const lockContent = JSON.stringify({ pid: process.pid, token: 'active-owner', createdAt: Date.now() });
+    fs.writeFileSync(lockPath, lockContent);
+
+    const db = new Database(dbPath);
+    try {
+      await expect(runMigrations(db, 'up', { migrationsDir, lockTimeoutMs: 200 }))
+        .rejects.toThrow(/Timed out waiting for migration lock/);
+      expect(fs.existsSync(lockPath)).toBe(true);
+      expect(fs.readFileSync(lockPath, 'utf8')).toBe(lockContent);
+    } finally {
+      db.close();
+      fs.rmSync(lockPath, { force: true });
+    }
+  });
+
+  it('only releases the lockfile when the owner token still matches', async () => {
+    const migrationsDir = createMigrationsDir();
+    const dbDir = createMigrationsDir();
+    const dbPath = path.join(dbDir, 'token-protect.db');
+    const lockPath = `${dbPath}.migrate.lock`;
+    const foreignContent = JSON.stringify({ pid: process.pid, token: 'foreign-owner', createdAt: Date.now() });
+    writeMigration(migrationsDir, '20260608_000001_swap_lock.ts', `
+      import fs from 'fs';
+      import type Database from 'better-sqlite3';
+
+      export function up(db: Database.Database): void {
+        fs.writeFileSync(${JSON.stringify(lockPath)}, ${JSON.stringify(foreignContent)});
+        db.exec('CREATE TABLE IF NOT EXISTS token_ok (id INTEGER PRIMARY KEY)');
+      }
+
+      export function down(db: Database.Database): void {
+        db.exec('DROP TABLE IF EXISTS token_ok');
+      }
+    `);
+
+    const db = new Database(dbPath);
+    try {
+      await runMigrations(db, 'up', { migrationsDir, lockTimeoutMs: 2_000 });
+      expect(hasTable(db, 'token_ok')).toBe(true);
+      expect(fs.existsSync(lockPath)).toBe(true);
+      expect(fs.readFileSync(lockPath, 'utf8')).toBe(foreignContent);
+    } finally {
+      db.close();
+      fs.rmSync(lockPath, { force: true });
+    }
+  });
 });
+
+function findUnusedPid(): number {
+  for (let pid = 400_000; pid < 410_000; pid += 1) {
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ESRCH') return pid;
+    }
+  }
+  throw new Error('Could not find unused PID');
+}
 
 function createMigrationsDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'freellmapi-migrations-'));

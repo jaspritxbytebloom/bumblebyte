@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -11,6 +12,189 @@ export type MigrationState = 'applied' | 'pending';
 export interface MigrationRunnerOptions {
   migrationsDir?: string;
   migrationFileExtension?: '.ts' | '.js';
+  lockTimeoutMs?: number;
+}
+
+interface MigrationLockMetadata {
+  pid: number;
+  token: string;
+  createdAt: number;
+}
+
+const DEFAULT_LOCK_TIMEOUT_MS = 30_000;
+const LOCK_POLL_MIN_MS = 40;
+const LOCK_POLL_MAX_MS = 150;
+const STALE_CORRUPT_LOCK_GRACE_MS = 5_000;
+const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms: number): void {
+  Atomics.wait(sleepBuffer, 0, 0, ms);
+}
+
+function sleepAsync(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function lockPathForDb(db: Db): string | null {
+  if (db.memory === true) return null;
+  const dbPath = db.name;
+  if (!dbPath || dbPath === ':memory:') return null;
+  return `${path.resolve(dbPath)}.migrate.lock`;
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    // EPERM means the process exists under another user — definitely alive.
+    return code === 'EPERM';
+  }
+}
+
+function readLockFile(lockPath: string): { meta: MigrationLockMetadata | null; raw: string | null; mtimeMs: number } {
+  try {
+    const stat = fs.lstatSync(lockPath);
+    if (!stat.isFile()) return { meta: null, raw: null, mtimeMs: stat.mtimeMs };
+    const raw = fs.readFileSync(lockPath, 'utf8');
+    try {
+      const parsed = JSON.parse(raw) as Partial<MigrationLockMetadata>;
+      if (
+        typeof parsed.pid === 'number' &&
+        Number.isInteger(parsed.pid) &&
+        parsed.pid > 0 &&
+        typeof parsed.token === 'string' &&
+        parsed.token.length > 0 &&
+        typeof parsed.createdAt === 'number'
+      ) {
+        return { meta: parsed as MigrationLockMetadata, raw, mtimeMs: stat.mtimeMs };
+      }
+    } catch {
+      // Malformed/truncated JSON — preserve raw and mtimeMs so aged corrupt locks can be reclaimed.
+    }
+    return { meta: null, raw, mtimeMs: stat.mtimeMs };
+  } catch {
+    return { meta: null, raw: null, mtimeMs: 0 };
+  }
+}
+
+function tryReclaimStaleLock(lockPath: string): boolean {
+  const snapshot = readLockFile(lockPath);
+  // Active process holds this lock — never touch it.
+  if (snapshot.meta && isPidAlive(snapshot.meta.pid)) return false;
+  // Unreadable/partial lockfile younger than grace window may be mid-write.
+  if (!snapshot.meta && (snapshot.mtimeMs === 0 || Date.now() - snapshot.mtimeMs < STALE_CORRUPT_LOCK_GRACE_MS)) {
+    return false;
+  }
+
+  // Re-check exact content before renaming aside so we never remove a lock
+  // freshly acquired by another live process between read and reclaim.
+  const latest = readLockFile(lockPath);
+  if (latest.meta && isPidAlive(latest.meta.pid)) return false;
+  if (latest.raw !== snapshot.raw || latest.mtimeMs !== snapshot.mtimeMs) return false;
+
+  const reclaimedPath = `${lockPath}.stale.${crypto.randomUUID()}`;
+  try {
+    fs.renameSync(lockPath, reclaimedPath);
+  } catch {
+    return false;
+  }
+  try {
+    fs.unlinkSync(reclaimedPath);
+  } catch {
+    // Best-effort cleanup of renamed stale marker.
+  }
+  return true;
+}
+
+function tryAcquireLock(lockPath: string): string | null {
+  const token = crypto.randomUUID();
+  let fd: number;
+  try {
+    // O_CREAT | O_EXCL ('wx') is atomic and refuses to follow existing symlinks.
+    fd = fs.openSync(lockPath, 'wx', 0o600);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EEXIST') return null;
+    throw err;
+  }
+  try {
+    const payload: MigrationLockMetadata = {
+      pid: process.pid,
+      token,
+      createdAt: Date.now(),
+    };
+    fs.writeFileSync(fd, JSON.stringify(payload), 'utf8');
+  } catch (err) {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+    try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
+    throw err;
+  }
+  fs.closeSync(fd);
+  return token;
+}
+
+function releaseLock(lockPath: string, token: string): void {
+  const current = readLockFile(lockPath);
+  // Only remove the lockfile if this holder still owns the token.
+  if (!current.meta || current.meta.token !== token) return;
+  try {
+    fs.unlinkSync(lockPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+  }
+}
+
+function withMigrationLockSync<T>(db: Db, timeoutMs: number, fn: () => T): T {
+  const lockPath = lockPathForDb(db);
+  if (!lockPath) return fn();
+
+  const deadline = Date.now() + timeoutMs;
+  let token: string | null = null;
+  let waitMs = LOCK_POLL_MIN_MS;
+  while (!token) {
+    token = tryAcquireLock(lockPath);
+    if (token) break;
+    if (tryReclaimStaleLock(lockPath)) continue;
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for migration lock at ${lockPath} after ${timeoutMs}ms`);
+    }
+    sleepSync(waitMs);
+    waitMs = Math.min(LOCK_POLL_MAX_MS, waitMs + 20);
+  }
+
+  try {
+    return fn();
+  } finally {
+    releaseLock(lockPath, token);
+  }
+}
+
+async function withMigrationLockAsync<T>(db: Db, timeoutMs: number, fn: () => Promise<T>): Promise<T> {
+  const lockPath = lockPathForDb(db);
+  if (!lockPath) return fn();
+
+  const deadline = Date.now() + timeoutMs;
+  let token: string | null = null;
+  let waitMs = LOCK_POLL_MIN_MS;
+  while (!token) {
+    token = tryAcquireLock(lockPath);
+    if (token) break;
+    if (tryReclaimStaleLock(lockPath)) continue;
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for migration lock at ${lockPath} after ${timeoutMs}ms`);
+    }
+    await sleepAsync(waitMs);
+    waitMs = Math.min(LOCK_POLL_MAX_MS, waitMs + 20);
+  }
+
+  try {
+    return await fn();
+  } finally {
+    releaseLock(lockPath, token);
+  }
 }
 
 export interface MigrationStatus {
@@ -45,47 +229,56 @@ export async function runMigrations(
   direction: MigrationDirection = 'up',
   options: MigrationRunnerOptions = {},
 ): Promise<void> {
-  initializeMigrationTracking(db);
-  const records = getMigrationRecords(options);
+  const timeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
+  return withMigrationLockAsync(db, timeoutMs, async () => {
+    initializeMigrationTracking(db);
+    const records = getMigrationRecords(options);
 
-  if (direction === 'up') {
-    await runPendingMigrations(db, records, options);
-    return;
-  }
+    if (direction === 'up') {
+      await runPendingMigrations(db, records, options);
+      return;
+    }
 
-  if (direction === 'down') {
-    await runLatestDownMigration(db, records, options);
-    return;
-  }
+    if (direction === 'down') {
+      await runLatestDownMigration(db, records, options);
+      return;
+    }
 
-  throw new Error(`Unknown migration direction: ${direction}`);
+    throw new Error(`Unknown migration direction: ${direction}`);
+  });
 }
 
 export function runMigrationsSync(
   db: Db,
   direction: MigrationDirection = 'up',
+  options: { lockTimeoutMs?: number } = {},
 ): void {
-  initializeMigrationTracking(db);
-  const records = getDefaultMigrationRecords();
+  const timeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
+  withMigrationLockSync(db, timeoutMs, () => {
+    initializeMigrationTracking(db);
+    const records = getDefaultMigrationRecords();
 
-  if (direction === 'up') {
-    runPendingMigrationsSync(db, records);
-    return;
-  }
+    if (direction === 'up') {
+      runPendingMigrationsSync(db, records);
+      return;
+    }
 
-  if (direction === 'down') {
-    runLatestDownMigrationSync(db, records);
-    return;
-  }
+    if (direction === 'down') {
+      runLatestDownMigrationSync(db, records);
+      return;
+    }
 
-  throw new Error(`Unknown migration direction: ${direction}`);
+    throw new Error(`Unknown migration direction: ${direction}`);
+  });
 }
 
 /** Apply only the named migrations, in their usual order. Builds a database as
  *  an older release left it. */
 export function applyMigrationsSync(db: Db, filenames: ReadonlySet<string>): void {
-  initializeMigrationTracking(db);
-  runPendingMigrationsSync(db, getDefaultMigrationRecords().filter(record => filenames.has(record.filename)));
+  withMigrationLockSync(db, DEFAULT_LOCK_TIMEOUT_MS, () => {
+    initializeMigrationTracking(db);
+    runPendingMigrationsSync(db, getDefaultMigrationRecords().filter(record => filenames.has(record.filename)));
+  });
 }
 
 export function getMigrationStatuses(

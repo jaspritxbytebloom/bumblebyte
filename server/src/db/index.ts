@@ -148,6 +148,10 @@ export function connectDb(
 
   db = factory(resolvedPath);
   activeFactory = factory;
+  // Set busy_timeout BEFORE switching journal_mode so two processes opening a
+  // brand-new database simultaneously wait instead of failing immediately with
+  // SQLITE_BUSY while the other enables WAL.
+  db.pragma('busy_timeout = 5000');
   if (!isMemory) {
     const walResult = db.pragma('journal_mode = WAL') as unknown;
     const journalMode = Array.isArray(walResult)
@@ -160,10 +164,6 @@ export function connectDb(
     if (String(journalMode).toLowerCase() === 'wal') db.pragma('synchronous = NORMAL');
   }
   db.pragma('foreign_keys = ON');
-  // The dashboard and the proxy hot path write concurrently; without a busy
-  // timeout the loser of a write race gets SQLITE_BUSY immediately and the
-  // request fails. Five seconds is far longer than any write here takes.
-  db.pragma('busy_timeout = 5000');
 
   if (!isMemory) restrictDbFilePermissions(resolvedPath);
 
